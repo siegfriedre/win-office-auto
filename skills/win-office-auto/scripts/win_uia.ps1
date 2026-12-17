@@ -1,6 +1,8 @@
 <#
 .SYNOPSIS
-  win_uia.ps1 - Zero-dependency, token-efficient Windows UI Automation CLI.
+  win_uia.ps1 - Zero-dependency, token-efficient, background-first Windows UI Automation CLI.
+  By default, click/type NEVER steal window focus, move the mouse, or touch the clipboard.
+  If a control cannot be operated in the background, exits with code 2 and prints [FOREGROUND_REQUIRED].
   Run with Windows PowerShell 5.1:
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File win_uia.ps1 <command> [options]
 #>
@@ -26,7 +28,8 @@ param(
     [switch]$Double,
     [switch]$Right,
     [switch]$Clear,
-    [switch]$Enter
+    [switch]$Enter,
+    [switch]$AllowForeground
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,7 +41,7 @@ Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# Native Win32 helpers: DPI awareness, window focus, mouse click
+# Native Win32 helpers: DPI awareness, window focus, mouse click, background text message
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -68,10 +71,14 @@ public static class WinUiaNative {
     [DllImport("user32.dll")]
     public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
+
     public const uint MOUSEEVENTF_LEFTDOWN  = 0x0002;
     public const uint MOUSEEVENTF_LEFTUP    = 0x0004;
     public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
     public const uint MOUSEEVENTF_RIGHTUP   = 0x0010;
+    public const uint WM_SETTEXT            = 0x000C;
 
     public static void EnableDpiAwareness() {
         try {
@@ -88,6 +95,12 @@ public static class WinUiaNative {
             ShowWindow(h, 9); // SW_RESTORE
         }
         SetForegroundWindow(h);
+    }
+
+    public static bool SetWindowTextBg(long childHwnd, string text) {
+        if (childHwnd <= 0) return false;
+        IntPtr res = SendMessage(new IntPtr(childHwnd), WM_SETTEXT, IntPtr.Zero, text);
+        return res != IntPtr.Zero;
     }
 
     public static void ClickAt(int x, int y, bool rightClick, bool doubleClick) {
@@ -188,7 +201,6 @@ function Resolve-TargetWindow([long]$targetHwnd, [string]$targetTitle) {
 
 function Convert-FriendlyKeys([string]$inputKeys) {
     if ([string]::IsNullOrWhiteSpace($inputKeys)) { return "" }
-    # If already using SendKeys syntax with braces or ^/%/+, pass through if no '+' combo word
     $lower = $inputKeys.Trim().ToLower()
     switch ($lower) {
         "enter"     { return "{ENTER}" }
@@ -238,39 +250,112 @@ function Convert-FriendlyKeys([string]$inputKeys) {
     return $inputKeys
 }
 
-function Try-NativeInvoke([long]$targetHwnd, [string]$autoId, [string]$elName, [string]$ctrlType) {
-    if ($targetHwnd -le 0 -or ([string]::IsNullOrWhiteSpace($autoId) -and [string]::IsNullOrWhiteSpace($elName))) {
-        return $false
-    }
+function Find-CachedElement([long]$targetHwnd, $target) {
+    if ($targetHwnd -le 0) { return $null }
     try {
         $win = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$targetHwnd)
-        if ($null -eq $win) { return $false }
-        $conds = New-Object System.Collections.Generic.List[System.Windows.Automation.Condition]
-        if (-not [string]::IsNullOrWhiteSpace($autoId)) {
-            $conds.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $autoId)))
-        }
-        if (-not [string]::IsNullOrWhiteSpace($elName)) {
-            $conds.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $elName)))
-        }
-        $cond = if ($conds.Count -eq 1) { $conds[0] } else { New-Object System.Windows.Automation.AndCondition($conds.ToArray()) }
-        $found = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-        if ($null -eq $found) { return $false }
+        if ($null -eq $win) { return $null }
 
+        $conds = New-Object System.Collections.Generic.List[System.Windows.Automation.Condition]
+        if (-not [string]::IsNullOrWhiteSpace($target.autoId)) {
+            $conds.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, [string]$target.autoId)))
+        }
+        if (-not [string]::IsNullOrWhiteSpace($target.name)) {
+            $conds.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, [string]$target.name)))
+        }
+        if ($conds.Count -eq 0) { return $null }
+        $cond = if ($conds.Count -eq 1) { $conds[0] } else { New-Object System.Windows.Automation.AndCondition($conds.ToArray()) }
+
+        $all = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+        if ($null -eq $all -or $all.Count -eq 0) { return $null }
+        if ($all.Count -eq 1) { return $all.Item(0) }
+
+        # Pick the match closest to cached center point (cx, cy) and matching control type
+        $best = $null
+        $bestScore = [double]::MaxValue
+        for ($i = 0; $i -lt $all.Count; $i++) {
+            $cand = $all.Item($i)
+            try {
+                $rect = $cand.Current.BoundingRectangle
+                $dx = ($rect.Left + $rect.Width / 2.0) - [double]$target.cx
+                $dy = ($rect.Top + $rect.Height / 2.0) - [double]$target.cy
+                $dist = [Math]::Sqrt($dx * $dx + $dy * $dy)
+                $ct = Get-ShortControlType $cand
+                if ($target.type -and $ct -ne $target.type) { $dist += 10000.0 }
+                if ($dist -lt $bestScore) {
+                    $bestScore = $dist
+                    $best = $cand
+                }
+            } catch { }
+        }
+        return $best
+    } catch { }
+    return $null
+}
+
+function Try-BackgroundInvoke([long]$targetHwnd, $target) {
+    $found = Find-CachedElement -targetHwnd $targetHwnd -target $target
+    if ($null -eq $found) { return $null }
+    try {
         $pat = $null
         if ($found.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
             ([System.Windows.Automation.InvokePattern]$pat).Invoke()
-            return $true
+            return "InvokePattern"
         }
         if ($found.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {
             ([System.Windows.Automation.TogglePattern]$pat).Toggle()
-            return $true
+            return "TogglePattern"
         }
         if ($found.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {
             ([System.Windows.Automation.SelectionItemPattern]$pat).Select()
-            return $true
+            return "SelectionItemPattern"
+        }
+        if ($found.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pat)) {
+            $ec = [System.Windows.Automation.ExpandCollapsePattern]$pat
+            if ($ec.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) {
+                $ec.Expand()
+            } else {
+                $ec.Collapse()
+            }
+            return "ExpandCollapsePattern"
         }
     } catch { }
-    return $false
+    return $null
+}
+
+function Try-BackgroundSetText([long]$targetHwnd, $target, [string]$newText, [bool]$clearFirst) {
+    $found = Find-CachedElement -targetHwnd $targetHwnd -target $target
+    if ($null -eq $found) { return $null }
+    try {
+        $pat = $null
+        if ($found.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {
+            $vp = [System.Windows.Automation.ValuePattern]$pat
+            if (-not $vp.Current.IsReadOnly) {
+                $finalText = $newText
+                if (-not $clearFirst) {
+                    $existing = $vp.Current.Value
+                    if ($existing) { $finalText = $existing + $newText }
+                }
+                $vp.SetValue($finalText)
+                return "ValuePattern"
+            }
+        }
+    } catch { }
+    try {
+        $childHwnd = [long]$found.Current.NativeWindowHandle
+        if ($childHwnd -gt 0 -and $clearFirst) {
+            if ([WinUiaNative]::SetWindowTextBg($childHwnd, $newText)) {
+                return "WM_SETTEXT"
+            }
+        }
+    } catch { }
+    return $null
+}
+
+function Exit-ForegroundRequired([string]$reason) {
+    Write-Output ("[FOREGROUND_REQUIRED] {0}" -f $reason)
+    Write-Output "Action aborted without stealing focus, mouse, or clipboard. Ask the user for permission and retry with -AllowForeground."
+    exit 2
 }
 
 switch ($Action) {
@@ -299,6 +384,9 @@ switch ($Action) {
     }
 
     "focus" {
+        if (-not $AllowForeground.IsPresent) {
+            Exit-ForegroundRequired "Bringing a window to the foreground changes your active focus."
+        }
         $win = Resolve-TargetWindow -targetHwnd $Hwnd -targetTitle $Title
         $h = [long]$win.Current.NativeWindowHandle
         [WinUiaNative]::FocusHwnd($h)
@@ -325,7 +413,6 @@ switch ($Action) {
         $visited = 0
         $maxVisit = [Math]::Max($MaxNodes * 10, 1200)
 
-        # Iterative DFS stack to stay fast and safe
         $stack = New-Object System.Collections.Generic.Stack[object]
         $stack.Push([pscustomobject]@{ El = $win; Depth = 0 })
 
@@ -389,7 +476,6 @@ switch ($Action) {
                         $child = $walker.GetNextSibling($child)
                         $cCount++
                     }
-                    # Push in reverse so DFS visits in natural visual/DOM order
                     for ($i = $childList.Count - 1; $i -ge 0; $i--) {
                         $stack.Push([pscustomobject]@{ El = $childList[$i]; Depth = ($depth + 1) })
                     }
@@ -419,9 +505,12 @@ switch ($Action) {
 
     "click" {
         if ($X -ge 0 -and $Y -ge 0) {
+            if (-not $AllowForeground.IsPresent) {
+                Exit-ForegroundRequired ("Raw coordinate click ({0},{1}) moves your mouse cursor and requires foreground." -f $X, $Y)
+            }
             if ($Hwnd -gt 0) { [WinUiaNative]::FocusHwnd($Hwnd); Start-Sleep -Milliseconds 100 }
             [WinUiaNative]::ClickAt($X, $Y, $Right.IsPresent, $Double.IsPresent)
-            Write-Output ("Clicked coordinates ({0},{1})" -f $X, $Y)
+            Write-Output ("Clicked coordinates ({0},{1}) [foreground]" -f $X, $Y)
             exit 0
         }
         if ([string]::IsNullOrWhiteSpace($Ref)) { throw "Pass -Ref @eN or -X/-Y." }
@@ -430,29 +519,56 @@ switch ($Action) {
         $target = $state.elements | Where-Object { $_.ref -eq $Ref } | Select-Object -First 1
         if ($null -eq $target) { throw "Ref '$Ref' not found in last snapshot." }
 
+        # Step 1: Always attempt silent background UIA pattern first (ZERO focus/mouse impact)
+        if (-not $Double.IsPresent -and -not $Right.IsPresent) {
+            $method = Try-BackgroundInvoke -targetHwnd ([long]$state.hwnd) -target $target
+            if ($method) {
+                Write-Output ("Invoked {0} [{1}] ""{2}"" in background via {3} (no focus/mouse stolen)" -f $target.ref, $target.type, $target.name, $method)
+                exit 0
+            }
+        }
+
+        # Step 2: Foreground physical mouse click needed -> gate on -AllowForeground
+        if (-not $AllowForeground.IsPresent) {
+            $kind = if ($Double.IsPresent) { "Double-click" } elseif ($Right.IsPresent) { "Right-click" } else { "Click" }
+            Exit-ForegroundRequired ("{0} on {1} [{2}] ""{3}"" in ""{4}"" is not supported via background UIA patterns and requires foreground mouse simulation." -f $kind, $target.ref, $target.type, $target.name, $state.title)
+        }
+
         if ($state.hwnd -gt 0) {
             [WinUiaNative]::FocusHwnd([long]$state.hwnd)
             Start-Sleep -Milliseconds 100
         }
-
-        $invoked = $false
-        if (-not $Double.IsPresent -and -not $Right.IsPresent) {
-            $invoked = Try-NativeInvoke -targetHwnd ([long]$state.hwnd) -autoId $target.autoId -elName $target.name -ctrlType $target.type
-        }
-        if ($invoked) {
-            Write-Output ("Invoked {0} [{1}] ""{2}"" via UIA pattern" -f $target.ref, $target.type, $target.name)
-        } else {
-            [WinUiaNative]::ClickAt([int]$target.cx, [int]$target.cy, $Right.IsPresent, $Double.IsPresent)
-            Write-Output ("Clicked {0} [{1}] ""{2}"" at ({3},{4})" -f $target.ref, $target.type, $target.name, $target.cx, $target.cy)
-        }
+        [WinUiaNative]::ClickAt([int]$target.cx, [int]$target.cy, $Right.IsPresent, $Double.IsPresent)
+        Write-Output ("Clicked {0} [{1}] ""{2}"" at ({3},{4}) [foreground]" -f $target.ref, $target.type, $target.name, $target.cx, $target.cy)
     }
 
     "type" {
+        $state = $null
+        $target = $null
         if (-not [string]::IsNullOrWhiteSpace($Ref)) {
             if (-not (Test-Path $CachePath)) { throw "No snapshot cache found. Run 'snapshot' first." }
             $state = Get-Content -Path $CachePath -Raw -Encoding UTF8 | ConvertFrom-Json
             $target = $state.elements | Where-Object { $_.ref -eq $Ref } | Select-Object -First 1
             if ($null -eq $target) { throw "Ref '$Ref' not found in last snapshot." }
+
+            # Step 1: Always attempt silent background ValuePattern / WM_SETTEXT first
+            if (-not $Enter.IsPresent) {
+                $bgMethod = Try-BackgroundSetText -targetHwnd ([long]$state.hwnd) -target $target -newText $Text -clearFirst $Clear.IsPresent
+                if ($bgMethod) {
+                    Write-Output ("Typed {0} chars into {1} [{2}] ""{3}"" in background via {4} (no focus/clipboard stolen)" -f $Text.Length, $target.ref, $target.type, $target.name, $bgMethod)
+                    exit 0
+                }
+            }
+        }
+
+        # Step 2: Foreground clipboard+SendKeys needed -> gate on -AllowForeground
+        if (-not $AllowForeground.IsPresent) {
+            $desc = if ($target) { ("{0} [{1}] ""{2}"" in ""{3}""" -f $target.ref, $target.type, $target.name, $state.title) } else { "active window" }
+            $extra = if ($Enter.IsPresent) { " (including pressing Enter)" } else { "" }
+            Exit-ForegroundRequired ("Typing into {0}{1} is not supported via background UIA ValuePattern and requires foreground focus + clipboard paste." -f $desc, $extra)
+        }
+
+        if ($target) {
             if ($state.hwnd -gt 0) {
                 [WinUiaNative]::FocusHwnd([long]$state.hwnd)
                 Start-Sleep -Milliseconds 100
@@ -496,11 +612,14 @@ switch ($Action) {
             Start-Sleep -Milliseconds 50
             [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
         }
-        Write-Output ("Typed {0} chars{1}" -f $Text.Length, $(if ($Ref) { " into $Ref" } else { "" }))
+        Write-Output ("Typed {0} chars{1} [foreground]" -f $Text.Length, $(if ($Ref) { " into $Ref" } else { "" }))
     }
 
     "keys" {
         if ([string]::IsNullOrWhiteSpace($Keys)) { throw "Missing -Keys parameter." }
+        if (-not $AllowForeground.IsPresent) {
+            Exit-ForegroundRequired ("Sending keyboard shortcut '{0}' requires foreground window focus." -f $Keys)
+        }
         if ($Hwnd -gt 0 -or -not [string]::IsNullOrWhiteSpace($Title)) {
             $win = Resolve-TargetWindow -targetHwnd $Hwnd -targetTitle $Title
             [WinUiaNative]::FocusHwnd([long]$win.Current.NativeWindowHandle)
@@ -508,7 +627,7 @@ switch ($Action) {
         }
         $mapped = Convert-FriendlyKeys $Keys
         [System.Windows.Forms.SendKeys]::SendWait($mapped)
-        Write-Output ("Sent keys: {0} (mapped: {1})" -f $Keys, $mapped)
+        Write-Output ("Sent keys: {0} (mapped: {1}) [foreground]" -f $Keys, $mapped)
     }
 
     "wait" {

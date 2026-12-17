@@ -3,15 +3,19 @@
 一个**零外部依赖、极省 Token** 的 Windows 桌面与办公自动化插件（Antigravity Plugin / 通用 Skill）。
 
 ## 特点
-1. **零冗余 Token**：
+1. **后台静默优先，不抢鼠键（v1.1+）**：
+   - Office 操作默认完全隐藏窗口（`Visible = $false`）后台执行；
+   - 桌面 UIA 操作默认**绝不抢窗口焦点、不移动鼠标指针、不碰系统剪贴板**（优先走 UIA 原生 `Invoke/Toggle/Select/Expand/ValuePattern` 与 `WM_SETTEXT`）；
+   - 一旦遇到不支持后台模式的控件，脚本会自动安全中止并输出 `[FOREGROUND_REQUIRED]`，由 Agent 提醒你并经你同意后才允许加 `-AllowForeground` 临时接管前台。
+2. **零冗余 Token**：
    - 采用 Skill 按需加载机制，平时不占系统提示词上下文；
    - 桌面操作基于 **Windows UI Automation (UIA)** 语义控件树（输出 `@e1`、`@e2` 短编号），无需反复传整张高清截图；
    - Word / Excel / PPT 直接通过 **Office COM 接口**读写和导出 PDF，精准且不点偏。
-2. **零环境依赖，开箱即用**：
+3. **零环境依赖，开箱即用**：
    - 完全基于 Windows 10/11 系统自带的 `powershell.exe`（.NET UIAutomation + Office COM），**无需安装 Python、Node.js 或任何第三方包**。
-3. **支持中文输入与高分屏**：
+4. **支持中文输入与高分屏**：
    - 内置 DPI 感知，解决 125%/150%/200% 缩放点击偏移问题；
-   - 输入文本内部采用剪贴板粘贴并自动还原原剪贴板，中文和标点符号不乱码。
+   - 前台输入时采用剪贴板粘贴并自动还原原剪贴板，中文和标点符号不乱码。
 
 ## 如何共享给别人
 
