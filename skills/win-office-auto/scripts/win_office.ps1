@@ -51,10 +51,23 @@ function Release-Com($obj) {
 }
 
 function New-OfficeApp([string]$progId) {
+    $fallbacks = @{
+        "Word.Application"       = @("KWPS.Application")
+        "Excel.Application"      = @("KET.Application")
+        "PowerPoint.Application" = @("KWPP.Application")
+    }
     try {
         return New-Object -ComObject $progId
     } catch {
-        throw "Failed to create COM object '$progId'. Ensure Microsoft Office is installed on this Windows machine. Details: $($_.Exception.Message)"
+        $primaryErr = $_.Exception.Message
+        if ($fallbacks.ContainsKey($progId)) {
+            foreach ($alt in $fallbacks[$progId]) {
+                try {
+                    return New-Object -ComObject $alt
+                } catch { }
+            }
+        }
+        throw "Failed to create COM object '$progId' (and WPS fallback if applicable). Ensure Microsoft Office or WPS Office is installed on this Windows machine. Details: $primaryErr"
     }
 }
 

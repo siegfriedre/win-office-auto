@@ -1,10 +1,10 @@
 {
   "name": "win-office-auto",
   "displayName": "Windows Office & Desktop Automation",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "author": "siegfriedre",
   "repository": "https://github.com/siegfriedre/win-office-auto",
-  "description": "Zero-dependency, token-efficient, background-first Windows desktop automation (UI Automation tree) and Office (Word/Excel/PowerPoint) COM workflow that avoids stealing user focus/mouse/keyboard.",
+  "description": "Zero-dependency, token-efficient, background-first Windows desktop automation (Win32 EnumWindows, UIA BFS/RawView, native WinRT OCR, Set-of-Mark screenshot, scroll/wait-for) and Office/WPS COM workflow.",
   "suggestedPrompts": [
     "帮我列出当前打开的 Windows 窗口，并用计算器算一下 128*36",
     "读取桌面上某份 Word/Excel 文件的内容并导出成 PDF",
