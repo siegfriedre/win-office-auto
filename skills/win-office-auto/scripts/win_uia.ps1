@@ -682,10 +682,10 @@ function Get-TopWindows([string]$filterText, [bool]$includeHidden = $false) {
 
 function Test-WindowElevationMismatch([long]$targetHwnd) {
     if ($script:CurrentIsAdmin -or $targetHwnd -eq 0) { return $false }
-    $pid = [uint32]0
-    [void][WinUiaNative]::GetWindowThreadProcessId([IntPtr]$targetHwnd, [ref]$pid)
-    if ($pid -eq 0) { return $false }
-    $elev = [WinUiaNative]::CheckProcessElevation($pid)
+    $targetPid = [uint32]0
+    [void][WinUiaNative]::GetWindowThreadProcessId([IntPtr]$targetHwnd, [ref]$targetPid)
+    if ($targetPid -eq 0) { return $false }
+    $elev = [WinUiaNative]::CheckProcessElevation($targetPid)
     return ($elev -eq "elevated" -or $elev -eq "access_denied")
 }
 
