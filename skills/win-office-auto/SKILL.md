@@ -50,6 +50,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$UIA" windows -Filter "
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$UIA" snapshot -Title "计算器"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$UIA" snapshot -Title "企业微信" -View raw -MaxNodes 100
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$UIA" find -Title "企业微信" -Query "搜索" -View raw
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$UIA" find -Title "Clash Verge" -Query "toggle"  # finds nameless TogglePattern switches (e.g. Tauri/Electron)
 
 # 3. Zero-dependency Windows native OCR fallback & annotated screenshot (Set-of-Mark)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$UIA" ocr -Title "企业微信"

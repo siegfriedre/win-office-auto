@@ -1,7 +1,7 @@
 {
   "name": "win-office-auto",
   "displayName": "Windows Office & Desktop Automation",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "siegfriedre",
   "repository": "https://github.com/siegfriedre/win-office-auto",
   "description": "Zero-dependency, token-efficient, background-first Windows desktop automation (Win32 EnumWindows, UIA BFS/RawView, native WinRT OCR, Set-of-Mark screenshot, scroll/wait-for) and Office/WPS COM workflow.",

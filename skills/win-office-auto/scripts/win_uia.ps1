@@ -922,6 +922,16 @@ function Pick-ClosestElement($candidates, $target) {
     return $best
 }
 
+function Get-ElementToggleState([System.Windows.Automation.AutomationElement]$el) {
+    $patObj = $null
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$patObj)) {
+        try {
+            return ([System.Windows.Automation.TogglePattern]$patObj).Current.ToggleState.ToString()
+        } catch { }
+    }
+    return $null
+}
+
 function Find-CachedElement([long]$targetHwnd, $target) {
     if ($targetHwnd -eq 0) { return $null }
     try {
@@ -964,6 +974,14 @@ function Find-CachedElement([long]$targetHwnd, $target) {
             $all3 = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond3)
             $hit3 = Pick-ClosestElement -candidates $all3 -target $target
             if ($null -ne $hit3) { return $hit3 }
+        }
+
+        # Priority 4: Nameless TogglePattern controls matched by closest coordinate
+        if (-not [string]::IsNullOrWhiteSpace($target.toggleState)) {
+            $togCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsTogglePatternAvailableProperty, $true)
+            $all4 = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $togCond)
+            $hit4 = Pick-ClosestElement -candidates $all4 -target $target
+            if ($null -ne $hit4) { return $hit4 }
         }
     } catch { }
     return $null
@@ -1048,6 +1066,7 @@ function Invoke-UiaBfsScan {
 
                         $displayName = if (-not [string]::IsNullOrWhiteSpace($name)) { $name } elseif (-not [string]::IsNullOrWhiteSpace($helpText)) { $helpText } else { "" }
                         $hasTextInfo = (-not [string]::IsNullOrWhiteSpace($displayName)) -or (-not [string]::IsNullOrWhiteSpace($val))
+                        $toggleState = if ($isInteractive) { Get-ElementToggleState $el } else { $null }
 
                         $includeNode = $false
                         if ($isConditional -and [string]::IsNullOrWhiteSpace($MatchControlType)) {
@@ -1056,7 +1075,7 @@ function Invoke-UiaBfsScan {
                                 $includeNode = $true
                             }
                         } else {
-                            if ($hasTextInfo -or ($isInteractive -and -not [string]::IsNullOrWhiteSpace($autoId))) {
+                            if ($hasTextInfo -or ($isInteractive -and (-not [string]::IsNullOrWhiteSpace($autoId) -or $null -ne $toggleState))) {
                                 $includeNode = $true
                             }
                         }
@@ -1064,7 +1083,8 @@ function Invoke-UiaBfsScan {
                         if ($includeNode) {
                             $passQuery = $true
                             if (-not [string]::IsNullOrWhiteSpace($MatchQuery)) {
-                                $passQuery = ($name -like "*$MatchQuery*") -or ($helpText -like "*$MatchQuery*") -or ($autoId -like "*$MatchQuery*") -or ($val -like "*$MatchQuery*") -or ($clsName -like "*$MatchQuery*") -or ($ct -like "*$MatchQuery*")
+                                $toggleTag = if ($toggleState) { "toggle:$toggleState" } else { "" }
+                                $passQuery = ($name -like "*$MatchQuery*") -or ($helpText -like "*$MatchQuery*") -or ($autoId -like "*$MatchQuery*") -or ($val -like "*$MatchQuery*") -or ($clsName -like "*$MatchQuery*") -or ($ct -like "*$MatchQuery*") -or ($toggleTag -like "*$MatchQuery*")
                             }
                             if ($passQuery) {
                                 $refId = "@e" + ($elements.Count + 1)
@@ -1076,24 +1096,25 @@ function Invoke-UiaBfsScan {
                                     if ($null -ne $rawRid) { $ridArr = @($rawRid | ForEach-Object { [int]$_ }) }
                                 } catch { }
                                 $elements.Add([pscustomobject]@{
-                                    ref       = $refId
-                                    type      = $ct
-                                    name      = $displayName
-                                    rawName   = $name
-                                    helpText  = $helpText
-                                    value     = $val
-                                    autoId    = $autoId
-                                    className = $clsName
-                                    runtimeId = $ridArr
-                                    enabled   = $enabled
-                                    cx        = $cx
-                                    cy        = $cy
-                                    relX      = ($cx - $winRect.Left)
-                                    relY      = ($cy - $winRect.Top)
-                                    w         = [int]$rect.Width
-                                    h         = [int]$rect.Height
-                                    bounds    = ("{0},{1},{2}x{3}" -f [int]$rect.Left, [int]$rect.Top, [int]$rect.Width, [int]$rect.Height)
-                                    source    = "uia"
+                                    ref         = $refId
+                                    type        = $ct
+                                    name        = $displayName
+                                    rawName     = $name
+                                    helpText    = $helpText
+                                    value       = $val
+                                    autoId      = $autoId
+                                    className   = $clsName
+                                    runtimeId   = $ridArr
+                                    toggleState = $toggleState
+                                    enabled     = $enabled
+                                    cx          = $cx
+                                    cy          = $cy
+                                    relX        = ($cx - $winRect.Left)
+                                    relY        = ($cy - $winRect.Top)
+                                    w           = [int]$rect.Width
+                                    h           = [int]$rect.Height
+                                    bounds      = ("{0},{1},{2}x{3}" -f [int]$rect.Left, [int]$rect.Top, [int]$rect.Width, [int]$rect.Height)
+                                    source      = "uia"
                                 })
                             }
                         }
@@ -1135,6 +1156,7 @@ function Write-UiaScanOutput($scan) {
         $line = "{0} [{1}]" -f $e.ref, $e.type
         if ($e.name) { $line += (' "' + $e.name + '"') }
         if ($e.value -and $e.value -ne $e.name) { $line += (' val="' + $e.value + '"') }
+        if ($e.toggleState) { $line += (" toggle=" + $e.toggleState) }
         if ($e.autoId) { $line += (" id=" + $e.autoId) }
         if (-not $e.enabled) { $line += " (disabled)" }
         Write-Output $line
